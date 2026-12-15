@@ -1,5 +1,4 @@
 export default {
-  "index": { display: "hidden" },
   "seccion-2-1": "2.1 Qué necesitas saber de un LLM",
   "seccion-2-2": "2.2 Tokens y ventana de contexto",
   "seccion-2-3": "2.3 Temperatura y top-p",
