@@ -1,4 +1,4 @@
 export default {
   "index": { display: "hidden" },
-  "seccion-3-1": "3.1 Anatomía de un prompt",
+  "seccion-4-1": "4.1 Anatomía de un prompt",
 }
