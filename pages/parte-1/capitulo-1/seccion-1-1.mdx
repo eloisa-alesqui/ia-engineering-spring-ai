@@ -64,8 +64,8 @@ No toda la IA es igual. Existe un espectro de complejidad creciente, y en mi exp
 | **Generación** | El modelo produce texto a partir de un input | Generar el borrador de un email de respuesta al cliente |
 | **Clasificación** | El modelo asigna una categoría a un input | Clasificar tickets de soporte por tipo y urgencia |
 | **Extracción** | El modelo extrae datos estructurados de texto libre | Extraer importe, fecha y proveedor de una factura en PDF |
-| **Búsqueda semántica** | Buscar por significado, no por palabras exactas | «Busca la política de devoluciones» encuentra el documento aunque no use esas palabras |
-| **RAG** | El modelo responde usando tus documentos privados | Un asistente que responde sobre tu base de conocimiento interna |
+| **Búsqueda semántica** | Devuelve los documentos más parecidos por significado, no por palabras exactas | «Busca la política de devoluciones» encuentra el documento aunque no use esas palabras |
+| **RAG** | Recupera esos documentos y el modelo redacta una respuesta a partir de ellos | Un asistente que responde sobre tu base de conocimiento interna |
 | **Agentes** | El modelo decide qué acciones ejecutar en tu sistema | Un agente que consulta pedidos, modifica reservas y escala a un humano si no puede resolver |
 
 Los tres primeros niveles siguen el patrón que acabas de ver: texto de entrada, modelo, texto de salida, lógica de negocio. **A partir de la búsqueda semántica aparecen piezas nuevas.** La búsqueda semántica no genera texto, sino vectores que comparas entre sí (capítulos 5 y 6). RAG combina esa búsqueda con la generación (capítulo 7). Y un agente es un bucle en el que el modelo pide ejecutar herramientas de tu sistema hasta resolver la tarea (capítulos 12 y 13).
