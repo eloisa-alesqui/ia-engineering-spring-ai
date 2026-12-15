@@ -1,0 +1,171 @@
+---
+title: "3.1 Del @RestController al LLM: tu primer ChatClient"
+---
+
+import { Callout } from 'nextra/components'
+import Mermaid from '../../../components/Mermaid'
+import ProveedorSwitch from '../../../components/ProveedorSwitch'
+
+# 3.1 Del @RestController al LLM: tu primer ChatClient
+
+Llevamos dos capítulos hablando de modelos, tokens y proveedores sin escribir una línea de Java. Se acabó. En esta sección vas a montar un endpoint REST que habla con un LLM — y vas a comprobar que se parece mucho más a lo que ya haces cada día que a cualquier tutorial de IA que hayas visto.
+
+## Qué es Spring AI (y qué no es)
+
+Spring AI es el proyecto de Spring para integrar modelos de IA en aplicaciones Java. Su promesa es la misma que la de Spring Data o la de `JdbcTemplate`: una abstracción portable sobre una tecnología que cambia por debajo. Tú programas contra `ChatClient`. Qué modelo hay detrás lo decide la configuración.
+
+Spring AI **no es** un modelo, ni un proveedor, ni un sustituto de entender lo que vimos en los capítulos 1 y 2. Es la pieza de integración — la que en la sección 1.1 llamábamos «ingeniería de integración». Hace la llamada HTTP, serializa los mensajes, gestiona los reintentos y te devuelve un objeto Java. Las decisiones sobre qué modelo, con qué datos y a qué coste siguen siendo tuyas.
+
+<Callout type="info">
+  Este libro usa **Spring AI 2.0**, que funciona sobre **Spring Boot 4.0 y 4.1**. Si vienes de Spring AI 1.x, la API de `ChatClient` es muy parecida, pero cambian algunos nombres de propiedades y la forma de declarar herramientas. Lo iremos señalando donde importe.
+</Callout>
+
+## Las dependencias
+
+Spring AI publica un BOM, igual que Spring Cloud. Lo importas una vez y te olvidas de alinear versiones:
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-bom</artifactId>
+            <version>2.0.2</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+```
+
+Después añades el starter web de siempre y **un starter por proveedor**. Para empezar, OpenAI:
+
+```xml
+<dependencies>
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>org.springframework.ai</groupId>
+        <artifactId>spring-ai-starter-model-openai</artifactId>
+    </dependency>
+</dependencies>
+```
+
+El patrón del nombre es siempre el mismo: `spring-ai-starter-model-<proveedor>`. Anthropic, Ollama, Mistral, Azure OpenAI, Bedrock — todos siguen esa convención.
+
+## La configuración
+
+En `application.yml`, la clave de la API y el modelo:
+
+```yaml
+spring:
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY}
+      chat:
+        model: gpt-5-mini
+```
+
+La clave sale de una variable de entorno. No la escribas en el fichero, ni siquiera «solo para probar»: esa línea acaba en un commit antes de lo que crees, y una clave de API filtrada es una factura que pagas tú por lo que consume otro.
+
+<Callout type="warning">
+  Si vienes de Spring AI 1.x, ojo con las propiedades: en 2.0 desaparece el segmento `options`. Lo que antes era `spring.ai.openai.chat.options.model` ahora es `spring.ai.openai.chat.model`. Muchos ejemplos de internet siguen usando la forma antigua.
+</Callout>
+
+## El endpoint
+
+Con eso ya puedes escribir el controlador:
+
+```java
+@RestController
+@RequestMapping("/consultas")
+class ConsultaController {
+
+    private final ChatClient chatClient;
+
+    ConsultaController(ChatClient.Builder builder) {
+        this.chatClient = builder.build();
+    }
+
+    @PostMapping
+    RespuestaConsulta consultar(@Valid @RequestBody PeticionConsulta peticion) {
+        String respuesta = chatClient.prompt()
+                .user(peticion.pregunta())
+                .call()
+                .content();
+        return new RespuestaConsulta(respuesta);
+    }
+}
+
+record PeticionConsulta(@NotBlank @Size(max = 2000) String pregunta) {}
+
+record RespuestaConsulta(String respuesta) {}
+```
+
+Si quitas las tres líneas del `chatClient`, es un controlador como cualquier otro: un DTO de entrada validado, un DTO de salida, inyección por constructor. Eso no es casualidad — es el punto de partida de todo el libro.
+
+Lo pruebas igual que cualquier endpoint:
+
+```bash
+curl -X POST localhost:8080/consultas \
+  -H "Content-Type: application/json" \
+  -d '{"pregunta": "¿Qué diferencia hay entre un seguro a terceros y a todo riesgo?"}'
+```
+
+El `@Size(max = 2000)` no es decorativo. Como vimos en la sección 1.6, cada carácter que envías al modelo es coste. Un endpoint sin límite de tamaño es un endpoint en el que cualquiera puede decidir cuánto pagas.
+
+## Qué ha pasado por debajo
+
+No has creado ningún bean. No has escrito ningún cliente HTTP. Y sin embargo te ha llegado un `ChatClient.Builder` al constructor. Esto es lo que ha hecho la autoconfiguración de Spring Boot:
+
+<Mermaid chart={`sequenceDiagram
+    participant C as ConsultaController
+    participant CC as ChatClient
+    participant M as ChatModel de OpenAI
+    participant API as API de OpenAI
+    C->>CC: prompt().user(pregunta).call()
+    CC->>M: Prompt con un UserMessage
+    M->>API: POST con los mensajes en JSON
+    API-->>M: respuesta JSON
+    M-->>CC: ChatResponse
+    CC-->>C: content()
+`} />
+
+- El starter de OpenAI registra un **`ChatModel`** de OpenAI configurado con las propiedades de tu `application.yml`. Es la pieza que sabe hablar el dialecto de un proveedor concreto.
+- Spring AI registra un **`ChatClient.Builder`** que envuelve ese `ChatModel`. Es la API fluida que usas tú, y no sabe nada de OpenAI.
+- Tu controlador solo ve el `ChatClient`. No hay un `import` de OpenAI en todo tu código.
+
+`ChatModel` es la capa baja; `ChatClient` es la que vas a usar en casi todo tu código. En la sección 3.2 veremos cuándo tiene sentido bajar al `ChatModel` y cómo se configura cada uno.
+
+## Cambiar de proveedor
+
+Aquí es donde se ve si lo que defendíamos en la sección 2.7 era teoría o no. Para pasar de OpenAI a Anthropic, o a un modelo en local con Ollama, cambias la dependencia y el `application.yml`. El controlador no se toca.
+
+Pruébalo: elige un proveedor y mira qué cambia.
+
+<ProveedorSwitch />
+
+El caso de Ollama es el que más interesa en muchas empresas españolas: el modelo corre en tu máquina o en tu red, no hay clave de API y los datos no salen de tu infraestructura. Para desarrollo local es la opción más cómoda — y para algunos casos regulados, como vimos en la sección 2.6, puede ser la única viable.
+
+<Callout type="warning">
+  «El controlador no se toca» no significa «el sistema se comporta igual». Cambiar de modelo cambia la calidad, la latencia, el coste y la forma en que el modelo interpreta tus prompts. La portabilidad del código es real; la del comportamiento hay que comprobarla con pruebas. Lo veremos en el capítulo 18.
+</Callout>
+
+## Lo que tienes y lo que te falta
+
+Con unas veinte líneas tienes un endpoint que funciona. Pero no tienes un endpoint listo para producción:
+
+| Lo que ya tienes | Lo que falta (y dónde lo veremos) |
+|---|---|
+| Llamada al modelo con un proveedor configurable | Streaming para no tener al usuario esperando — sección 3.3 |
+| Validación básica del input | Respuestas estructuradas en lugar de texto libre — sección 3.4 |
+| Clave de API fuera del código | Memoria de conversación — sección 3.5 |
+| | Timeouts, reintentos y qué hacer si el proveedor cae — sección 3.7 |
+
+Cada una de esas filas es una sección de este capítulo. Ninguna requiere aprender nada que no sepas ya como desarrollador Spring — solo aplicarlo a una dependencia nueva.
+
+<Callout>
+  Un LLM en Spring Boot es una dependencia más del `pom.xml`. Lo difícil no es llamarlo — es todo lo que tiene que pasar alrededor de esa llamada.
+</Callout>
