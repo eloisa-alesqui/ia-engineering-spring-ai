@@ -144,6 +144,32 @@ La última fila es la importante. En la sección 1.1 decíamos que la salida del
   La salida estructurada y el streaming no se llevan bien. `entity()` necesita la respuesta completa para convertirla en tu `record`, y la validación del esquema que veremos en la sección 3.4 no funciona en modo streaming. Si necesitas un objeto Java, usa `.call()`.
 </Callout>
 
+## Decisiones de arquitectura
+
+### ¿Server-Sent Events o WebSockets?
+
+**Mi respuesta:** Server-Sent Events.
+
+**Por qué:** el flujo es de un solo sentido — del servidor al navegador — y SSE funciona sobre HTTP normal. Pasa por tus balanceadores, tu autenticación y tus filtros de Spring Security sin tocar nada. WebSockets abre otro protocolo que hay que securizar, balancear y monitorizar aparte.
+
+**Te dirán:** «En producción el streaming no funciona: la respuesta llega toda de golpe».
+
+**Respondes:** eso pasa cuando un proxy intermedio — un nginx, un API gateway — acumula la respuesta antes de enviarla. No es un problema de SSE, es de configuración: hay que desactivar el buffering para ese endpoint. Conviene probarlo en un entorno con la misma infraestructura que producción, no solo en local.
+
+**Cambiaría de opinión si:** el cliente tiene que enviar mensajes por el mismo canal mientras recibe — una interfaz de voz o una edición colaborativa en tiempo real —. Eso es bidireccional de verdad, y ahí WebSockets tiene sentido.
+
+### ¿Qué pasa si el proveedor deja de responder a mitad de una respuesta?
+
+**Mi respuesta:** un timeout de inactividad entre trozos, un evento de error dentro del stream y **ningún reintento automático**.
+
+**Por qué:** un proveedor colgado no siempre corta la conexión; a veces simplemente deja de enviar. Con `.timeout(Duration.ofSeconds(20))` sobre el `Flux`, si pasan veinte segundos sin un trozo nuevo, se lanza un error y el `onErrorResume` que vimos más arriba lo convierte en el evento `error`. El valor exacto depende de tu modelo: un modelo con razonamiento puede estar callado bastante tiempo antes del primer token.
+
+**Te dirán:** «Pon un reintento y el usuario ni se entera».
+
+**Respondes:** en streaming, sí se entera. Ya ha visto media respuesta, y el reintento genera otra distinta desde el principio: texto duplicado o incoherente, y el doble de tokens. Los reintentos automáticos son para `.call()`, que veremos en la sección 3.7. En streaming, el usuario decide si quiere reintentar.
+
+**Cambiaría de opinión si:** el frontend no muestra nada hasta tener la respuesta completa. Pero entonces no estás haciendo streaming: vuelve a `.call()`.
+
 ## El mental model
 
 - El streaming **no hace más rápido al modelo**: adelanta el momento en que el usuario empieza a leer.

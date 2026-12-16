@@ -180,6 +180,44 @@ El `ChatClient.Builder` que inyecta Spring es un prototipo: cada inyección reci
   Verás ejemplos que construyen los clientes con `ChatClient.builder(chatModel)` directamente. Funciona, pero se salta el builder autoconfigurado: pierdes la observabilidad y cualquier personalización que hayas declarado para todos los clientes. Para un test vale; para producción, usa el builder que te da Spring.
 </Callout>
 
+## Decisiones de arquitectura
+
+### ¿Un modelo para todo o uno por tarea?
+
+**Mi respuesta:** empieza con uno. Separa cuando los datos de uso te digan que una tarea concreta concentra el coste o necesita más calidad.
+
+**Por qué:** cada modelo adicional es una configuración más que probar, monitorizar y migrar cuando el proveedor lo retire. Esa complejidad solo se justifica con números: los tokens por cliente que registras desde `chatResponse()`.
+
+**Te dirán:** «Usar el modelo más capaz para clasificar tickets es tirar el dinero».
+
+**Respondes:** probablemente, pero no lo sé hasta medirlo. Si el clasificador gasta poco frente al resto, optimizarlo no mueve la factura. Separar es barato con dos beans de `ChatClient`, así que puedo esperar a tener el dato.
+
+**Cambiaría de opinión si:** desde el diseño ya sé que una tarea tendrá un volumen muy superior al resto — por ejemplo, clasificar todo el correo entrante —. Ahí separo desde el primer día.
+
+### ¿Las opciones del modelo van en `application.yml` o en el código?
+
+**Mi respuesta:** lo que depende del **entorno** va en `application.yml`: el modelo concreto, la URL, la clave. Lo que depende del **caso de uso** va en el código, con `defaultOptions`: la temperatura de un clasificador o el máximo de tokens de un resumidor.
+
+**Por qué:** la temperatura del clasificador no es configuración operativa, es parte de su diseño. Si cambia, cambia su comportamiento, y eso tiene que pasar por los tests y por una revisión, no por un cambio de propiedad en caliente.
+
+**Te dirán:** «Si está todo en el yml, puedo ajustarlo sin desplegar».
+
+**Respondes:** precisamente por eso no lo quiero ahí. Ajustar sin desplegar significa cambiar el comportamiento sin haber ejecutado los tests de regresión que veremos en el capítulo 18.
+
+**Cambiaría de opinión si:** tengo un sistema de evaluación automática que valida cada cambio de configuración antes de aplicarlo. Con eso, la configuración externa deja de ser un riesgo.
+
+### ¿Cómo controlas el coste desde el primer día?
+
+**Mi respuesta:** registrando los tokens de cada llamada, etiquetados por cliente y por endpoint, y poniendo un límite de tokens de salida en cada `ChatClient`.
+
+**Por qué:** la factura del proveedor llega agregada y tarde. No te dice qué endpoint se ha disparado ni desde cuándo. Los tokens por llamada sí, y en tiempo real.
+
+**Te dirán:** «Ya tenemos alertas de presupuesto en la consola del proveedor».
+
+**Respondes:** esa alerta te avisa de que hay un problema, pero no de dónde está. Con las métricas por endpoint, el aviso llega con el culpable identificado. Las dos cosas se complementan: no son alternativas.
+
+**Cambiaría de opinión:** aquí no. Medir el coste por llamada es barato y no hay escenario en producción en el que sobre.
+
 ## El mental model
 
 - **`ChatModel`** es el driver del proveedor. Lo eliges con el starter y lo configuras con propiedades.

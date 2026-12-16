@@ -166,6 +166,34 @@ Con unas veinte líneas tienes un endpoint que funciona. Pero no tienes un endpo
 
 Cada una de esas filas es una sección de este capítulo. Ninguna requiere aprender nada que no sepas ya como desarrollador Spring — solo aplicarlo a una dependencia nueva.
 
+## Decisiones de arquitectura
+
+Saber montar el endpoint es la mitad del trabajo. La otra mitad es poder defender por qué lo has montado así cuando alguien en la revisión de arquitectura te lo pregunte.
+
+### ¿Spring AI o el SDK del proveedor directamente?
+
+**Mi respuesta:** Spring AI, salvo que el producto dependa de una capacidad que solo da un proveedor y Spring AI aún no expone.
+
+**Por qué:** te da portabilidad entre proveedores, observabilidad integrada con Micrometer y todo el ecosistema que veremos en el libro — advisors, memoria, RAG, herramientas — sin escribirlo tú. Con el SDK directo, cada una de esas piezas es código tuyo que mantener.
+
+**Te dirán:** «Spring AI va siempre por detrás del proveedor: las novedades tardan semanas en llegar».
+
+**Respondes:** es cierto, y por eso la capa está bien partida. Si necesitas algo específico, usas las opciones propias del proveedor en una clase de configuración, o bajas al `ChatModel` en un punto concreto. Lo que no haces es acoplar toda la aplicación a un SDK por una funcionalidad.
+
+**Cambiaría de opinión si:** el valor diferencial del producto es precisamente una capacidad exclusiva de un proveedor y no hay intención de cambiarlo nunca.
+
+### ¿Dónde vive la clave de API?
+
+**Mi respuesta:** en desarrollo, en una variable de entorno. En producción, en un gestor de secretos — Vault, AWS Secrets Manager, Azure Key Vault — que la inyecta como propiedad al arrancar.
+
+**Por qué:** una clave de API de un LLM es una tarjeta de crédito con límite variable. Necesitas poder rotarla sin desplegar, saber quién la ha leído y revocarla en minutos si se filtra.
+
+**Te dirán:** «Ya está en una variable de entorno del contenedor, es suficiente».
+
+**Respondes:** la variable de entorno resuelve que no esté en Git. No resuelve la rotación, la auditoría ni quién puede leer la definición del contenedor. Para una clave que gasta dinero por cada petición, no basta.
+
+**Cambiaría de opinión si:** el proveedor no se usa con clave, sino con la identidad de la propia aplicación en la nube — como un modelo gestionado en Azure o Bedrock con roles. Ahí no hay clave que guardar.
+
 <Callout>
   Un LLM en Spring Boot es una dependencia más del `pom.xml`. Lo difícil no es llamarlo — es todo lo que tiene que pasar alrededor de esa llamada.
 </Callout>
