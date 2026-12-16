@@ -17,7 +17,7 @@ Spring AI es el proyecto de Spring para integrar modelos de IA en aplicaciones J
 Spring AI **no es** un modelo, ni un proveedor, ni un sustituto de entender lo que vimos en los capítulos 1 y 2. Es la pieza de integración — la que en la sección 1.1 llamábamos «ingeniería de integración». Hace la llamada HTTP, serializa los mensajes, gestiona los reintentos y te devuelve un objeto Java. Las decisiones sobre qué modelo, con qué datos y a qué coste siguen siendo tuyas.
 
 <Callout type="info">
-  Este libro usa **Spring AI 2.0**, que funciona sobre **Spring Boot 4.0 y 4.1**. Si vienes de Spring AI 1.x, la API de `ChatClient` es muy parecida, pero cambian algunos nombres de propiedades y la forma de declarar herramientas. Lo iremos señalando donde importe.
+  Este libro usa **Spring AI 2.1**, que funciona sobre **Spring Boot 4**. Si vienes de Spring AI 1.x, la API de `ChatClient` es muy parecida, pero cambian algunos nombres de propiedades y la forma de declarar herramientas. Lo iremos señalando donde importe.
 </Callout>
 
 ## Las dependencias
@@ -30,7 +30,7 @@ Spring AI publica un BOM, igual que Spring Cloud. Lo importas una vez y te olvid
         <dependency>
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-bom</artifactId>
-            <version>2.0.2</version>
+            <version>2.1.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -71,7 +71,7 @@ spring:
 La clave sale de una variable de entorno. No la escribas en el fichero, ni siquiera «solo para probar»: esa línea acaba en un commit antes de lo que crees, y una clave de API filtrada es una factura que pagas tú por lo que consume otro.
 
 <Callout type="warning">
-  Si vienes de Spring AI 1.x, ojo con las propiedades: en 2.0 desaparece el segmento `options`. Lo que antes era `spring.ai.openai.chat.options.model` ahora es `spring.ai.openai.chat.model`. Muchos ejemplos de internet siguen usando la forma antigua.
+  Si vienes de Spring AI 1.x, ojo con las propiedades: desde la 2.0 desaparece el segmento `options`. Lo que antes era `spring.ai.openai.chat.options.model` ahora es `spring.ai.openai.chat.model`. Muchos ejemplos de internet siguen usando la forma antigua.
 </Callout>
 
 ## El endpoint
