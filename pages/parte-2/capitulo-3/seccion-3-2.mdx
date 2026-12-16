@@ -1,0 +1,192 @@
+---
+title: "3.2 ChatModel y ChatClient: las dos capas de Spring AI"
+---
+
+import { Callout } from 'nextra/components'
+import OpcionesCascada from '../../../components/OpcionesCascada'
+
+# 3.2 ChatModel y ChatClient: las dos capas de Spring AI
+
+En la sección 3.1 inyectaste un `ChatClient.Builder` y funcionó. No hacía falta saber qué había debajo para escribir el primer endpoint. Pero en cuanto quieras usar dos modelos en la misma aplicación, controlar la temperatura por caso de uso o saber cuántos tokens ha gastado una llamada, vas a necesitar entender cómo está construido Spring AI por dentro. Son dos capas, y cada una tiene su sitio.
+
+## Dos capas, dos responsabilidades
+
+Si has trabajado con JDBC, ya conoces este patrón. Por debajo está la `Connection`: habla con una base de datos concreta, te da control total y te obliga a gestionarlo todo. Por encima está `JdbcTemplate`: te quita el código repetitivo y te deja centrarte en la consulta.
+
+En Spring AI pasa lo mismo:
+
+| | `ChatModel` | `ChatClient` |
+|---|---|---|
+| **Qué es** | La implementación de un proveedor concreto | La API fluida que usas en tu código |
+| **Entrada y salida** | `Prompt` → `ChatResponse` | `.system()`, `.user()` → `content()`, `entity()`, `chatResponse()` |
+| **Quién la crea** | El starter del proveedor | Spring AI, a partir del `ChatModel` |
+| **Sabe de proveedores** | Sí — hay uno por proveedor | No |
+| **Advisors, memoria, herramientas** | No | Sí |
+| **Analogía JDBC** | `Connection` | `JdbcTemplate` |
+
+El `ChatModel` es la pieza que sabe hablar el dialecto de OpenAI, de Anthropic o de Ollama: cómo se serializan los mensajes, qué cabeceras lleva la petición, cómo se interpreta la respuesta. El `ChatClient` envuelve ese `ChatModel` y le añade todo lo que necesita una aplicación real.
+
+## El ChatModel, al desnudo
+
+Puedes inyectar el `ChatModel` directamente y usarlo sin `ChatClient`:
+
+```java
+@Service
+class ResumidorSimple {
+
+    private final ChatModel chatModel;
+
+    ResumidorSimple(ChatModel chatModel) {
+        this.chatModel = chatModel;
+    }
+
+    String resumir(String texto) {
+        return chatModel.call("Resume en dos frases el siguiente texto:\n\n" + texto);
+    }
+}
+```
+
+Para algo así funciona. Pero has perdido mucho por el camino: no hay separación entre `system` y `user`, la instrucción y el contenido van concatenados — justo lo que desaconsejaremos en el capítulo 4 — y no tienes advisors, ni memoria, ni salida estructurada.
+
+Si necesitas más control, el `ChatModel` trabaja con un `Prompt` y devuelve un `ChatResponse`:
+
+```java
+ChatResponse respuesta = chatModel.call(new Prompt("Resume este texto: " + texto));
+String resumen = respuesta.getResult().getOutput().getText();
+```
+
+**Cuándo tiene sentido bajar a esta capa.** Casi nunca en código de aplicación. Los casos razonables son pocos: estás escribiendo una librería o un componente de infraestructura que se sitúa por debajo del `ChatClient`, o estás depurando qué llega exactamente al proveedor. En Spring AI 2.0 hay un motivo más para no hacerlo: el `ChatModel` ya no ejecuta herramientas por sí solo. El bucle de llamadas a herramientas — que veremos en el capítulo 12 — vive en el `ChatClient`. Si construyes sobre el `ChatModel`, ese bucle lo tienes que escribir tú.
+
+<Callout type="info">
+  Regla práctica: tu código de negocio depende de `ChatClient`. El `ChatModel` es configuración — lo eliges con el starter y lo ajustas con propiedades, pero no lo inyectas en tus servicios.
+</Callout>
+
+## Saber cuánto ha costado una llamada
+
+Hay una razón muy concreta para no quedarte siempre en `.content()`: el texto de la respuesta no te dice cuánto te ha costado. El `ChatResponse` sí.
+
+```java
+ChatResponse respuesta = chatClient.prompt()
+        .user(pregunta)
+        .call()
+        .chatResponse();
+
+Usage uso = respuesta.getMetadata().getUsage();
+log.info("Tokens: entrada={}, salida={}, total={}",
+        uso.getPromptTokens(), uso.getCompletionTokens(), uso.getTotalTokens());
+
+String texto = respuesta.getResult().getOutput().getText();
+```
+
+Esos tres números son la base de la fórmula de coste que vimos en la sección 1.6. Si no los registras desde el primer día, cuando llegue la primera factura no sabrás qué endpoint la ha disparado. En el capítulo 20 veremos cómo convertir esto en métricas con Micrometer en lugar de líneas de log.
+
+## Opciones: modelo, temperatura y compañía
+
+En la sección 2.3 vimos que la temperatura no es un valor universal: depende de la tarea. Un clasificador quiere temperatura baja; un generador de borradores, algo más alta. Si toda tu aplicación usa un único valor del `application.yml`, alguno de tus casos de uso está mal configurado.
+
+Spring AI te deja fijar las opciones en tres niveles:
+
+**1. Toda la aplicación**, en `application.yml`:
+
+```yaml
+spring:
+  ai:
+    openai:
+      chat:
+        model: gpt-5-mini
+        temperature: 0.7
+```
+
+**2. Un `ChatClient` concreto**, con `defaultOptions` al construirlo:
+
+```java
+ChatClient clasificador = builder
+        .defaultOptions(ChatOptions.builder()
+                .temperature(0.0)
+                .build())
+        .build();
+```
+
+**3. Una sola llamada**, con `.options(...)`:
+
+```java
+chatClient.prompt()
+        .user(ticket)
+        .options(ChatOptions.builder().model("gpt-5"))
+        .call()
+        .content();
+```
+
+La regla es la de siempre en Spring: **gana lo más específico.** Lo que pongas en la petición pisa lo del cliente, y lo del cliente pisa lo del `application.yml`. Pruébalo:
+
+<OpcionesCascada />
+
+`ChatOptions` contiene las opciones portables — modelo, temperatura, top-p, máximo de tokens — que tienen sentido en cualquier proveedor. Cada proveedor tiene además su propia clase, como `OpenAiChatOptions`, con lo que solo existe en ese proveedor. Usarla es legítimo, pero es exactamente el acoplamiento del que hablábamos en la sección 2.7: el día que cambies de proveedor, ese código no compila. Si la necesitas, que sea una decisión consciente y localizada en una clase de configuración, no repartida por los servicios.
+
+## Varios clientes en la misma aplicación
+
+El caso más habitual en una aplicación real no es cambiar de proveedor, sino **usar más de un modelo a la vez**: uno pequeño y barato para clasificar tickets, y otro más capaz para redactar respuestas. Es la idea de la sección 2.5 — el modelo adecuado para cada tarea — llevada al código.
+
+Con un solo proveedor, basta con declarar dos beans a partir del mismo builder:
+
+```java
+@Configuration
+class ClientesIaConfig {
+
+    @Bean
+    ChatClient clasificador(ChatClient.Builder builder) {
+        return builder
+                .defaultOptions(ChatOptions.builder()
+                        .model("gpt-5-mini")
+                        .temperature(0.0)
+                        .build())
+                .build();
+    }
+
+    @Bean
+    ChatClient redactor(ChatClient.Builder builder) {
+        return builder
+                .defaultOptions(ChatOptions.builder()
+                        .model("gpt-5")
+                        .temperature(0.5)
+                        .build())
+                .build();
+    }
+}
+```
+
+Y los inyectas por nombre, como cualquier otro bean:
+
+```java
+@Service
+class GestorTickets {
+
+    private final ChatClient clasificador;
+    private final ChatClient redactor;
+
+    GestorTickets(@Qualifier("clasificador") ChatClient clasificador,
+                  @Qualifier("redactor") ChatClient redactor) {
+        this.clasificador = clasificador;
+        this.redactor = redactor;
+    }
+}
+```
+
+El `ChatClient.Builder` que inyecta Spring es un prototipo: cada inyección recibe uno nuevo, así que configurar el del clasificador no afecta al del redactor.
+
+**Con dos proveedores distintos** — OpenAI para unas tareas y un Ollama local para otras — la cosa se complica, porque tienes dos `ChatModel` en el contexto y el builder autoconfigurado ya no sabe cuál usar. La documentación de Spring AI recomienda construir cada cliente con `ChatClientBuilderConfigurer` y marcar uno como `@Primary`. Es más configuración de la que cabe aquí, y casi nunca la necesitas el primer día.
+
+<Callout type="warning">
+  Verás ejemplos que construyen los clientes con `ChatClient.builder(chatModel)` directamente. Funciona, pero se salta el builder autoconfigurado: pierdes la observabilidad y cualquier personalización que hayas declarado para todos los clientes. Para un test vale; para producción, usa el builder que te da Spring.
+</Callout>
+
+## El mental model
+
+- **`ChatModel`** es el driver del proveedor. Lo eliges con el starter y lo configuras con propiedades.
+- **`ChatClient`** es tu API. Tus servicios dependen de él, y puedes tener varios con configuraciones distintas.
+- **Las opciones** se fijan en tres niveles, y gana el más cercano a la petición.
+- **`chatResponse()`** te da lo que `content()` esconde: cuántos tokens has gastado.
+
+<Callout>
+  Un modelo por aplicación es una simplificación de tutorial. En producción, cada tarea merece su modelo — y Spring AI te deja tenerlos todos detrás de la misma interfaz.
+</Callout>

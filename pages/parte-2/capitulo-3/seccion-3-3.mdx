@@ -1,0 +1,156 @@
+---
+title: "3.3 Streaming: respuestas que llegan mientras se escriben"
+---
+
+import { Callout } from 'nextra/components'
+import StreamingViz from '../../../components/StreamingViz'
+
+# 3.3 Streaming: respuestas que llegan mientras se escriben
+
+En la sección 1.6 vimos que la latencia de un LLM se mide en segundos, no en milisegundos. Para un endpoint REST, unos segundos de espera son una eternidad: el usuario no sabe si la aplicación está pensando o se ha colgado. Y no hay caché ni índice que lo arregle, porque el modelo genera la respuesta token a token y no puede ir más rápido de lo que va.
+
+Lo que sí puedes cambiar es **cuándo empieza a ver algo el usuario**. Eso es el streaming.
+
+## Dos tiempos que conviene separar
+
+Toda llamada a un LLM tiene dos tiempos:
+
+- **Tiempo hasta el primer token**: lo que tarda el modelo en empezar a escribir.
+- **Tiempo hasta la respuesta completa**: el primero más lo que tarda en generar todo lo demás.
+
+Con `.call()`, el usuario solo ve el segundo: hasta que el modelo no termina, tu endpoint no devuelve nada. Con `.stream()`, la respuesta va llegando según se genera, y el usuario empieza a leer en cuanto aparece el primer token.
+
+El tiempo total es el mismo. Lo que cambia es la experiencia. Pruébalo:
+
+<StreamingViz />
+
+El tercer escenario es el que más se olvida. Los modelos con razonamiento — los que en la sección 2.7 llamábamos con *thinking* — piensan antes de escribir la primera palabra de la respuesta. Ahí el streaming no te salva del primer silencio. Si tu caso de uso necesita respuesta inmediata, quizás no necesita un modelo con razonamiento.
+
+## Las dependencias: aquí entra WebFlux
+
+Para hacer streaming, Spring AI necesita el stack reactivo. Si tu aplicación es Spring MVC — lo más habitual — añades WebFlux **junto a** `spring-boot-starter-web`, no en su lugar:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-webflux</artifactId>
+</dependency>
+```
+
+Con los dos starters en el classpath, Spring Boot sigue arrancando tu aplicación como Spring MVC. WebFlux solo aporta lo necesario para trabajar con `Flux`. No tienes que migrar nada ni reescribir tus controladores.
+
+## El endpoint
+
+El cambio en el código es mínimo: `.stream()` en lugar de `.call()`, y el método devuelve un `Flux<String>` en lugar de un `String`.
+
+```java
+@RestController
+@RequestMapping("/consultas")
+class ConsultaStreamingController {
+
+    private final ChatClient chatClient;
+
+    ConsultaStreamingController(ChatClient.Builder builder) {
+        this.chatClient = builder.build();
+    }
+
+    @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    Flux<String> consultar(@RequestParam @NotBlank @Size(max = 2000) String pregunta) {
+        return chatClient.prompt()
+                .user(pregunta)
+                .stream()
+                .content();
+    }
+}
+```
+
+`TEXT_EVENT_STREAM_VALUE` le dice a Spring que responda con **Server-Sent Events**: la conexión HTTP se queda abierta y cada trozo de texto llega como un evento independiente. Es un estándar web sencillo, funciona sobre HTTP normal y no necesita WebSockets.
+
+Para verlo desde la terminal, `curl` con `-N` para que no acumule la salida:
+
+```bash
+curl -N "localhost:8080/consultas/stream?pregunta=Diferencia%20entre%20terceros%20y%20todo%20riesgo"
+```
+
+<Callout type="info">
+  He usado `GET` porque el `EventSource` del navegador solo sabe hacer peticiones `GET`. Si la pregunta es larga o lleva datos que no deben ir en la URL — y en una aplicación enterprise eso pasa enseguida —, usa `POST` y consume el stream en el frontend con `fetch` leyendo el `body` por partes.
+</Callout>
+
+## Los tokens, también en streaming
+
+En la sección 3.2 sacábamos los tokens consumidos del `ChatResponse`. En streaming, `.content()` solo te da el texto. Si quieres los metadatos, usas `.chatResponse()`, que devuelve un `Flux<ChatResponse>`:
+
+```java
+Flux<ChatResponse> respuestas = chatClient.prompt()
+        .user(pregunta)
+        .stream()
+        .chatResponse();
+```
+
+Cada elemento del `Flux` es un trozo de la respuesta. El uso de tokens no viene en todos: llega al final, cuando el proveedor sabe cuánto ha generado. Y con OpenAI, además, tienes que pedirlo explícitamente:
+
+```yaml
+spring:
+  ai:
+    openai:
+      chat:
+        stream-usage: true
+```
+
+Sin esa propiedad, tu endpoint de streaming funciona igual, pero no sabes cuánto te cuesta. Es fácil no darte cuenta hasta que alguien pregunta por qué el endpoint con más tráfico no aparece en las métricas de coste.
+
+## Cuando algo falla a mitad de respuesta
+
+Con `.call()`, si el proveedor falla, devuelves un error HTTP y listo. Con streaming, el problema es que **el código 200 ya se envió** con el primer token. Si el proveedor corta la conexión a mitad de la respuesta, no puedes cambiar el estado HTTP: el cliente ya ha empezado a pintar texto.
+
+La solución es avisar dentro del propio stream. Para eso necesitas controlar el tipo de evento, así que en lugar de `Flux<String>` devuelves `Flux<ServerSentEvent<String>>`:
+
+```java
+@GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+Flux<ServerSentEvent<String>> consultar(@RequestParam @NotBlank @Size(max = 2000) String pregunta) {
+    return chatClient.prompt()
+            .user(pregunta)
+            .stream()
+            .content()
+            .map(trozo -> ServerSentEvent.builder(trozo).build())
+            .onErrorResume(e -> {
+                log.error("Error durante el streaming", e);
+                return Flux.just(ServerSentEvent.<String>builder()
+                        .event("error")
+                        .data("No se ha podido completar la respuesta.")
+                        .build());
+            });
+}
+```
+
+El frontend escucha el evento `error` y decide qué hacer: mostrar un aviso, ofrecer reintentar o descartar el texto parcial. Lo que no debe hacer es dejar media respuesta en pantalla como si estuviera completa. En la sección 3.7 veremos reintentos y timeouts con más detalle.
+
+## Cuándo no usar streaming
+
+El streaming resuelve un problema de **percepción**, y solo tiene sentido cuando hay una persona mirando la pantalla. En el resto de casos, añade complejidad sin aportar nada:
+
+| Caso | ¿Streaming? | Por qué |
+|---|---|---|
+| Chat o asistente con un usuario esperando | Sí | Es exactamente el problema que resuelve |
+| Generación de borradores largos en una interfaz | Sí | El usuario empieza a leer antes |
+| Clasificación de tickets | No | La respuesta es una palabra y la consume tu código, no una persona |
+| Extracción de datos a un `record` | No | Necesitas la respuesta completa para convertirla y validarla |
+| Procesos batch o llamadas entre servicios | No | Nadie está mirando; `.call()` es más sencillo de testear y de reintentar |
+| Respuestas que hay que validar antes de mostrarlas | No | Con streaming, el usuario ve el texto antes de que puedas comprobarlo |
+
+La última fila es la importante. En la sección 1.1 decíamos que la salida del modelo se valida como si fuera input de usuario. El streaming rompe eso: el texto llega a la pantalla **antes** de que puedas validarlo. Para un asistente interno de RRHH puede ser aceptable. Para una respuesta que menciona importes, plazos legales o datos de un cliente, probablemente no. Ahí, la decisión es de producto, no técnica: ¿prefieres que el usuario espere o que vea algo que quizás tengas que retirar?
+
+<Callout type="warning">
+  La salida estructurada y el streaming no se llevan bien. `entity()` necesita la respuesta completa para convertirla en tu `record`, y la validación del esquema que veremos en la sección 3.4 no funciona en modo streaming. Si necesitas un objeto Java, usa `.call()`.
+</Callout>
+
+## El mental model
+
+- El streaming **no hace más rápido al modelo**: adelanta el momento en que el usuario empieza a leer.
+- En Spring MVC, añades WebFlux junto al starter web y devuelves un `Flux`. Nada más.
+- Los errores llegan **dentro** del stream, no como código HTTP.
+- Si nadie está mirando la pantalla, no lo necesitas.
+
+<Callout>
+  El streaming no reduce la latencia — cambia quién la ve. Úsalo donde hay una persona esperando, y en ningún otro sitio.
+</Callout>
