@@ -3,6 +3,7 @@ title: "3.1 Del @RestController al LLM: tu primer ChatClient"
 ---
 
 import { Callout } from 'nextra/components'
+import Decision from '../../../components/Decision'
 import Mermaid from '../../../components/Mermaid'
 import ProveedorSwitch from '../../../components/ProveedorSwitch'
 
@@ -15,6 +16,14 @@ Llevamos dos capítulos hablando de modelos, tokens y proveedores sin escribir u
 Spring AI es el proyecto de Spring para integrar modelos de IA en aplicaciones Java. Su promesa es la misma que la de Spring Data o la de `JdbcTemplate`: una abstracción portable sobre una tecnología que cambia por debajo. Tú programas contra `ChatClient`. Qué modelo hay detrás lo decide la configuración.
 
 Spring AI **no es** un modelo, ni un proveedor, ni un sustituto de entender lo que vimos en los capítulos 1 y 2. Es la pieza de integración — la que en la sección 1.1 llamábamos «ingeniería de integración». Hace la llamada HTTP, serializa los mensajes, gestiona los reintentos y te devuelve un objeto Java. Las decisiones sobre qué modelo, con qué datos y a qué coste siguen siendo tuyas.
+
+¿Por qué no llamar directamente al SDK del proveedor? Porque cada pieza que Spring AI te da hecha — portabilidad, observabilidad con Micrometer, advisors, memoria, RAG, herramientas — sería código tuyo que mantener. La objeción habitual es que Spring AI va por detrás del proveedor y las novedades tardan en llegar. Es cierto, y por eso la capa está bien partida: si necesitas algo que solo da un proveedor, usas sus opciones específicas en una clase de configuración, o bajas al `ChatModel` en un punto concreto. Lo que no haces es acoplar toda la aplicación a un SDK por una funcionalidad.
+
+<Decision
+  elige="Spring AI como capa de integración"
+  frente="El SDK de cada proveedor llamado desde tus servicios"
+  cambiaria="El valor diferencial del producto depende de una capacidad exclusiva de un proveedor que Spring AI no expone, y no hay intención de cambiar de proveedor"
+/>
 
 <Callout type="info">
   Este libro usa **Spring AI 2.1**, que funciona sobre **Spring Boot 4**. Si vienes de Spring AI 1.x, la API de `ChatClient` es muy parecida, pero cambian algunos nombres de propiedades y la forma de declarar herramientas. Lo iremos señalando donde importe.
@@ -68,7 +77,7 @@ spring:
         model: gpt-5-mini
 ```
 
-La clave sale de una variable de entorno. No la escribas en el fichero, ni siquiera «solo para probar»: esa línea acaba en un commit antes de lo que crees, y una clave de API filtrada es una factura que pagas tú por lo que consume otro.
+La clave sale de una variable de entorno. No la escribas en el fichero, ni siquiera «solo para probar»: esa línea acaba en un commit antes de lo que crees, y una clave de API filtrada es una factura que pagas tú por lo que consume otro. Eso vale para desarrollo. En producción, la clave vive en un gestor de secretos — Vault, AWS Secrets Manager, Azure Key Vault — que te deja rotarla sin desplegar, auditar quién la lee y revocarla en minutos. Y si usas un modelo gestionado en tu nube, como Azure OpenAI o Bedrock, lo normal es no tener clave: la aplicación se autentica con su propia identidad.
 
 <Callout type="warning">
   Si vienes de Spring AI 1.x, ojo con las propiedades: desde la 2.0 desaparece el segmento `options`. Lo que antes era `spring.ai.openai.chat.options.model` ahora es `spring.ai.openai.chat.model`. Muchos ejemplos de internet siguen usando la forma antigua.
@@ -165,34 +174,6 @@ Con unas veinte líneas tienes un endpoint que funciona. Pero no tienes un endpo
 | | Timeouts, reintentos y qué hacer si el proveedor cae — sección 3.7 |
 
 Cada una de esas filas es una sección de este capítulo. Ninguna requiere aprender nada que no sepas ya como desarrollador Spring — solo aplicarlo a una dependencia nueva.
-
-## Decisiones de arquitectura
-
-Saber montar el endpoint es la mitad del trabajo. La otra mitad es poder defender por qué lo has montado así cuando alguien en la revisión de arquitectura te lo pregunte.
-
-### ¿Spring AI o el SDK del proveedor directamente?
-
-**Mi respuesta:** Spring AI, salvo que el producto dependa de una capacidad que solo da un proveedor y Spring AI aún no expone.
-
-**Por qué:** te da portabilidad entre proveedores, observabilidad integrada con Micrometer y todo el ecosistema que veremos en el libro — advisors, memoria, RAG, herramientas — sin escribirlo tú. Con el SDK directo, cada una de esas piezas es código tuyo que mantener.
-
-**Te dirán:** «Spring AI va siempre por detrás del proveedor: las novedades tardan semanas en llegar».
-
-**Respondes:** es cierto, y por eso la capa está bien partida. Si necesitas algo específico, usas las opciones propias del proveedor en una clase de configuración, o bajas al `ChatModel` en un punto concreto. Lo que no haces es acoplar toda la aplicación a un SDK por una funcionalidad.
-
-**Cambiaría de opinión si:** el valor diferencial del producto es precisamente una capacidad exclusiva de un proveedor y no hay intención de cambiarlo nunca.
-
-### ¿Dónde vive la clave de API?
-
-**Mi respuesta:** en desarrollo, en una variable de entorno. En producción, en un gestor de secretos — Vault, AWS Secrets Manager, Azure Key Vault — que la inyecta como propiedad al arrancar.
-
-**Por qué:** una clave de API de un LLM es una tarjeta de crédito con límite variable. Necesitas poder rotarla sin desplegar, saber quién la ha leído y revocarla en minutos si se filtra.
-
-**Te dirán:** «Ya está en una variable de entorno del contenedor, es suficiente».
-
-**Respondes:** la variable de entorno resuelve que no esté en Git. No resuelve la rotación, la auditoría ni quién puede leer la definición del contenedor. Para una clave que gasta dinero por cada petición, no basta.
-
-**Cambiaría de opinión si:** el proveedor no se usa con clave, sino con la identidad de la propia aplicación en la nube — como un modelo gestionado en Azure o Bedrock con roles. Ahí no hay clave que guardar.
 
 <Callout>
   Un LLM en Spring Boot es una dependencia más del `pom.xml`. Lo difícil no es llamarlo — es todo lo que tiene que pasar alrededor de esa llamada.

@@ -3,6 +3,7 @@ title: "3.3 Streaming: respuestas que llegan mientras se escriben"
 ---
 
 import { Callout } from 'nextra/components'
+import Decision from '../../../components/Decision'
 import StreamingViz from '../../../components/StreamingViz'
 
 # 3.3 Streaming: respuestas que llegan mientras se escriben
@@ -66,6 +67,14 @@ class ConsultaStreamingController {
 
 `TEXT_EVENT_STREAM_VALUE` le dice a Spring que responda con **Server-Sent Events**: la conexión HTTP se queda abierta y cada trozo de texto llega como un evento independiente. Es un estándar web sencillo, funciona sobre HTTP normal y no necesita WebSockets.
 
+Que no necesite WebSockets es una ventaja, no una limitación. Aquí el flujo va en un solo sentido — del servidor al navegador —, y SSE pasa por tus balanceadores, tu autenticación y tus filtros de Spring Security sin tocar nada. Lo que sí te puede pasar es que en local funcione y en producción la respuesta llegue toda de golpe: algún proxy intermedio — un nginx, un API gateway — está acumulando la respuesta antes de enviarla. No es un problema de SSE, es de configuración: hay que desactivar el buffering para ese endpoint. Pruébalo pronto en un entorno con la misma infraestructura que producción.
+
+<Decision
+  elige="Server-Sent Events"
+  frente="WebSockets"
+  cambiaria="El cliente tiene que enviar mensajes por el mismo canal mientras recibe, como en una interfaz de voz o una edición colaborativa"
+/>
+
 Para verlo desde la terminal, `curl` con `-N` para que no acumule la salida:
 
 ```bash
@@ -123,7 +132,25 @@ Flux<ServerSentEvent<String>> consultar(@RequestParam @NotBlank @Size(max = 2000
 }
 ```
 
-El frontend escucha el evento `error` y decide qué hacer: mostrar un aviso, ofrecer reintentar o descartar el texto parcial. Lo que no debe hacer es dejar media respuesta en pantalla como si estuviera completa. En la sección 3.7 veremos reintentos y timeouts con más detalle.
+El frontend escucha el evento `error` y decide qué hacer: mostrar un aviso, ofrecer reintentar o descartar el texto parcial. Lo que no debe hacer es dejar media respuesta en pantalla como si estuviera completa.
+
+Hay un caso más traicionero que el corte: el proveedor que se queda colgado sin cerrar la conexión. Para eso, un timeout de inactividad sobre el propio `Flux`:
+
+```java
+.stream()
+.content()
+.timeout(Duration.ofSeconds(20))
+```
+
+Si pasan veinte segundos sin un trozo nuevo, se lanza un error y el `onErrorResume` lo convierte en el evento `error`. El valor depende del modelo: uno con razonamiento puede estar bastante tiempo callado antes del primer token.
+
+Lo que no conviene es reintentar automáticamente. El usuario ya ha visto media respuesta, y el reintento genera otra distinta desde el principio: texto duplicado o incoherente, y el doble de tokens. Los reintentos automáticos son para `.call()`; en streaming, quien decide si reintentar es el usuario.
+
+<Decision
+  elige="Timeout de inactividad, evento de error y reintento a petición del usuario"
+  frente="Reintento automático transparente"
+  cambiaria="El frontend no muestra nada hasta tener la respuesta completa, aunque entonces no necesitas streaming: usa .call()"
+/>
 
 ## Cuándo no usar streaming
 
@@ -143,32 +170,6 @@ La última fila es la importante. En la sección 1.1 decíamos que la salida del
 <Callout type="warning">
   La salida estructurada y el streaming no se llevan bien. `entity()` necesita la respuesta completa para convertirla en tu `record`, y la validación del esquema que veremos en la sección 3.4 no funciona en modo streaming. Si necesitas un objeto Java, usa `.call()`.
 </Callout>
-
-## Decisiones de arquitectura
-
-### ¿Server-Sent Events o WebSockets?
-
-**Mi respuesta:** Server-Sent Events.
-
-**Por qué:** el flujo es de un solo sentido — del servidor al navegador — y SSE funciona sobre HTTP normal. Pasa por tus balanceadores, tu autenticación y tus filtros de Spring Security sin tocar nada. WebSockets abre otro protocolo que hay que securizar, balancear y monitorizar aparte.
-
-**Te dirán:** «En producción el streaming no funciona: la respuesta llega toda de golpe».
-
-**Respondes:** eso pasa cuando un proxy intermedio — un nginx, un API gateway — acumula la respuesta antes de enviarla. No es un problema de SSE, es de configuración: hay que desactivar el buffering para ese endpoint. Conviene probarlo en un entorno con la misma infraestructura que producción, no solo en local.
-
-**Cambiaría de opinión si:** el cliente tiene que enviar mensajes por el mismo canal mientras recibe — una interfaz de voz o una edición colaborativa en tiempo real —. Eso es bidireccional de verdad, y ahí WebSockets tiene sentido.
-
-### ¿Qué pasa si el proveedor deja de responder a mitad de una respuesta?
-
-**Mi respuesta:** un timeout de inactividad entre trozos, un evento de error dentro del stream y **ningún reintento automático**.
-
-**Por qué:** un proveedor colgado no siempre corta la conexión; a veces simplemente deja de enviar. Con `.timeout(Duration.ofSeconds(20))` sobre el `Flux`, si pasan veinte segundos sin un trozo nuevo, se lanza un error y el `onErrorResume` que vimos más arriba lo convierte en el evento `error`. El valor exacto depende de tu modelo: un modelo con razonamiento puede estar callado bastante tiempo antes del primer token.
-
-**Te dirán:** «Pon un reintento y el usuario ni se entera».
-
-**Respondes:** en streaming, sí se entera. Ya ha visto media respuesta, y el reintento genera otra distinta desde el principio: texto duplicado o incoherente, y el doble de tokens. Los reintentos automáticos son para `.call()`, que veremos en la sección 3.7. En streaming, el usuario decide si quiere reintentar.
-
-**Cambiaría de opinión si:** el frontend no muestra nada hasta tener la respuesta completa. Pero entonces no estás haciendo streaming: vuelve a `.call()`.
 
 ## El mental model
 

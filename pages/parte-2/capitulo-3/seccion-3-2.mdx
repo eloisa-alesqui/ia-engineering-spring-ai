@@ -3,6 +3,7 @@ title: "3.2 ChatModel y ChatClient: las dos capas de Spring AI"
 ---
 
 import { Callout } from 'nextra/components'
+import Decision from '../../../components/Decision'
 import OpcionesCascada from '../../../components/OpcionesCascada'
 
 # 3.2 ChatModel y ChatClient: las dos capas de Spring AI
@@ -78,7 +79,7 @@ log.info("Tokens: entrada={}, salida={}, total={}",
 String texto = respuesta.getResult().getOutput().getText();
 ```
 
-Esos tres números son la base de la fórmula de coste que vimos en la sección 1.6. Si no los registras desde el primer día, cuando llegue la primera factura no sabrás qué endpoint la ha disparado. En el capítulo 20 veremos cómo convertir esto en métricas con Micrometer en lugar de líneas de log.
+Esos tres números son la base de la fórmula de coste que vimos en la sección 1.6. Si no los registras desde el primer día, cuando llegue la primera factura no sabrás qué endpoint la ha disparado. En el capítulo 20 veremos cómo convertir esto en métricas con Micrometer en lugar de líneas de log. Y no, las alertas de presupuesto de la consola del proveedor no lo sustituyen: te avisan de que hay un problema, pero no de dónde está. La factura llega agregada y tarde; los tokens por endpoint, con el culpable identificado y en tiempo real.
 
 ## Opciones: modelo, temperatura y compañía
 
@@ -122,6 +123,14 @@ La regla es la de siempre en Spring: **gana lo más específico.** Lo que pongas
 <OpcionesCascada />
 
 `ChatOptions` contiene las opciones portables — modelo, temperatura, top-p, máximo de tokens — que tienen sentido en cualquier proveedor. Cada proveedor tiene además su propia clase, como `OpenAiChatOptions`, con lo que solo existe en ese proveedor. Usarla es legítimo, pero es exactamente el acoplamiento del que hablábamos en la sección 2.7: el día que cambies de proveedor, ese código no compila. Si la necesitas, que sea una decisión consciente y localizada en una clase de configuración, no repartida por los servicios.
+
+Queda una pregunta: ¿qué va en el `application.yml` y qué en el código? La regla que uso es que lo que depende del **entorno** — el modelo concreto, la URL, la clave — va en configuración, y lo que depende del **caso de uso** — la temperatura del clasificador, el máximo de tokens del resumidor — va en el código con `defaultOptions`. La temperatura de un clasificador no es configuración operativa: es parte de su diseño. Si alguien la cambia en caliente para «ajustar sin desplegar», está cambiando el comportamiento sin pasar por los tests de regresión que veremos en el capítulo 18.
+
+<Decision
+  elige="Opciones del caso de uso en el código (defaultOptions); las del entorno en application.yml"
+  frente="Todas las opciones en application.yml para poder ajustarlas sin desplegar"
+  cambiaria="Tienes una evaluación automática que valida cada cambio de configuración antes de aplicarlo"
+/>
 
 ## Varios clientes en la misma aplicación
 
@@ -174,49 +183,19 @@ class GestorTickets {
 
 El `ChatClient.Builder` que inyecta Spring es un prototipo: cada inyección recibe uno nuevo, así que configurar el del clasificador no afecta al del redactor.
 
+Ahora bien, que separar sea fácil no significa que tengas que hacerlo desde el principio. Cada modelo adicional es una configuración más que probar, monitorizar y migrar el día que el proveedor lo retire. Si el clasificador gasta poco frente al resto, pasarlo a un modelo más barato no mueve la factura. Empieza con uno, registra los tokens por cliente como vimos antes, y separa cuando los números te lo pidan.
+
+<Decision
+  elige="Un solo modelo al empezar; separar por tarea cuando los tokens por cliente lo justifiquen"
+  frente="Un modelo distinto para cada tarea desde el primer día"
+  cambiaria="Desde el diseño sabes que una tarea tendrá mucho más volumen que el resto, como clasificar todo el correo entrante"
+/>
+
 **Con dos proveedores distintos** — OpenAI para unas tareas y un Ollama local para otras — la cosa se complica, porque tienes dos `ChatModel` en el contexto y el builder autoconfigurado ya no sabe cuál usar. La documentación de Spring AI recomienda construir cada cliente con `ChatClientBuilderConfigurer` y marcar uno como `@Primary`. Es más configuración de la que cabe aquí, y casi nunca la necesitas el primer día.
 
 <Callout type="warning">
   Verás ejemplos que construyen los clientes con `ChatClient.builder(chatModel)` directamente. Funciona, pero se salta el builder autoconfigurado: pierdes la observabilidad y cualquier personalización que hayas declarado para todos los clientes. Para un test vale; para producción, usa el builder que te da Spring.
 </Callout>
-
-## Decisiones de arquitectura
-
-### ¿Un modelo para todo o uno por tarea?
-
-**Mi respuesta:** empieza con uno. Separa cuando los datos de uso te digan que una tarea concreta concentra el coste o necesita más calidad.
-
-**Por qué:** cada modelo adicional es una configuración más que probar, monitorizar y migrar cuando el proveedor lo retire. Esa complejidad solo se justifica con números: los tokens por cliente que registras desde `chatResponse()`.
-
-**Te dirán:** «Usar el modelo más capaz para clasificar tickets es tirar el dinero».
-
-**Respondes:** probablemente, pero no lo sé hasta medirlo. Si el clasificador gasta poco frente al resto, optimizarlo no mueve la factura. Separar es barato con dos beans de `ChatClient`, así que puedo esperar a tener el dato.
-
-**Cambiaría de opinión si:** desde el diseño ya sé que una tarea tendrá un volumen muy superior al resto — por ejemplo, clasificar todo el correo entrante —. Ahí separo desde el primer día.
-
-### ¿Las opciones del modelo van en `application.yml` o en el código?
-
-**Mi respuesta:** lo que depende del **entorno** va en `application.yml`: el modelo concreto, la URL, la clave. Lo que depende del **caso de uso** va en el código, con `defaultOptions`: la temperatura de un clasificador o el máximo de tokens de un resumidor.
-
-**Por qué:** la temperatura del clasificador no es configuración operativa, es parte de su diseño. Si cambia, cambia su comportamiento, y eso tiene que pasar por los tests y por una revisión, no por un cambio de propiedad en caliente.
-
-**Te dirán:** «Si está todo en el yml, puedo ajustarlo sin desplegar».
-
-**Respondes:** precisamente por eso no lo quiero ahí. Ajustar sin desplegar significa cambiar el comportamiento sin haber ejecutado los tests de regresión que veremos en el capítulo 18.
-
-**Cambiaría de opinión si:** tengo un sistema de evaluación automática que valida cada cambio de configuración antes de aplicarlo. Con eso, la configuración externa deja de ser un riesgo.
-
-### ¿Cómo controlas el coste desde el primer día?
-
-**Mi respuesta:** registrando los tokens de cada llamada, etiquetados por cliente y por endpoint, y poniendo un límite de tokens de salida en cada `ChatClient`.
-
-**Por qué:** la factura del proveedor llega agregada y tarde. No te dice qué endpoint se ha disparado ni desde cuándo. Los tokens por llamada sí, y en tiempo real.
-
-**Te dirán:** «Ya tenemos alertas de presupuesto en la consola del proveedor».
-
-**Respondes:** esa alerta te avisa de que hay un problema, pero no de dónde está. Con las métricas por endpoint, el aviso llega con el culpable identificado. Las dos cosas se complementan: no son alternativas.
-
-**Cambiaría de opinión:** aquí no. Medir el coste por llamada es barato y no hay escenario en producción en el que sobre.
 
 ## El mental model
 
