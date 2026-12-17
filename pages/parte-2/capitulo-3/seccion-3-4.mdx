@@ -1,0 +1,191 @@
+---
+title: "3.4 Structured output: del texto libre a tus records"
+---
+
+import { Callout } from 'nextra/components'
+import Decision from '../../../components/Decision'
+import CapasValidacionViz from '../../../components/CapasValidacionViz'
+
+# 3.4 Structured output: del texto libre a tus records
+
+Hasta ahora el modelo nos devolvía texto y lo pasábamos tal cual al usuario. Eso sirve para un chat. En cuanto el LLM forma parte de un proceso — clasificar una incidencia, extraer los datos de una factura, decidir a qué departamento va un correo — el texto libre no te sirve de nada. Tu código necesita un objeto Java con campos tipados.
+
+Es normal desconfiar: ¿cómo vas a meter en tu dominio algo que genera un modelo probabilístico? La respuesta corta es que Spring AI te da las piezas para hacerlo **con garantías parecidas a las de cualquier integración externa**. La larga es esta sección.
+
+## entity(): un record en lugar de un String
+
+El cambio respecto a la sección 3.1 es una línea. Donde ponías `.content()`, pones `.entity()` con la clase que quieres recibir:
+
+```java
+record Clasificacion(String departamento, String prioridad, String resumen) {}
+
+Clasificacion c = chatClient.prompt()
+        .user(u -> u.text("Clasifica esta incidencia: {texto}").param("texto", texto))
+        .call()
+        .entity(Clasificacion.class);
+```
+
+Por debajo, Spring AI hace tres cosas. Genera un **JSON Schema** a partir de tu record. Añade al prompt unas instrucciones del tipo "responde solo con JSON que cumpla este esquema". Y cuando llega la respuesta, la deserializa con Jackson en tu record. Para ti es como llamar a un cliente REST tipado: pides un objeto y recibes un objeto.
+
+Si necesitas una lista, usas `ParameterizedTypeReference`, igual que con `RestClient`:
+
+```java
+List<Clasificacion> lote = chatClient.prompt()
+        .user(u -> u.text("Clasifica estas incidencias: {lista}").param("lista", textos))
+        .call()
+        .entity(new ParameterizedTypeReference<List<Clasificacion>>() {});
+```
+
+Y si además de la entidad quieres los tokens consumidos — lo vimos en la sección 3.2 —, `responseEntity()` te devuelve las dos cosas:
+
+```java
+var resultado = chatClient.prompt()
+        .user(texto)
+        .call()
+        .responseEntity(Clasificacion.class);
+
+Clasificacion c = resultado.entity();
+long tokens = resultado.response().getMetadata().getUsage().getTotalTokens();
+```
+
+## El problema: el modelo no está obligado a obedecer
+
+Con el comportamiento por defecto, el esquema viaja **como texto dentro del prompt**. El modelo lo lee y, casi siempre, lo respeta. Casi siempre. A veces añade "Aquí tienes el JSON:" delante. A veces devuelve un importe como `"1.452,00 €"` en lugar de un número. A veces se deja una llave sin cerrar porque llegó al límite de tokens.
+
+Es exactamente el mismo problema que tienes con cualquier API de terceros que no controlas: **lo que llega no es lo que el contrato dice, es lo que el otro lado decidió mandar**. Spring AI 2.1 te da dos defensas, y se pueden combinar.
+
+## Primera defensa: que lo garantice el proveedor
+
+La mayoría de proveedores actuales — OpenAI, Anthropic, Google, Mistral y Ollama según el modelo — aceptan el JSON Schema **como parámetro de la API**, no como texto del prompt. El proveedor restringe la generación para que la salida cumpla el esquema. Lo activas así:
+
+```java
+Factura f = chatClient.prompt()
+        .user(u -> u.text("Extrae los datos de esta factura: {texto}").param("texto", texto))
+        .call()
+        .entity(Factura.class, spec -> spec.useProviderStructuredOutput());
+```
+
+O para todas las llamadas de un cliente, con un advisor por defecto al construirlo:
+
+```java
+@Bean
+ChatClient extractorFacturas(ChatClient.Builder builder) {
+    return builder
+            .defaultAdvisors(AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT)
+            .build();
+}
+```
+
+Dos detalles que te ahorrarán una tarde. Si el modelo no lo soporta, Spring AI **ignora la opción sin avisar** y vuelve al esquema en el prompt: no te fíes de que está activo, compruébalo con el modelo que usas. Y en OpenAI el esquema no puede ser un array en la raíz, así que la lista del ejemplo anterior tienes que envolverla en un record: `record LoteClasificaciones(List<Clasificacion> items) {}`.
+
+Te dirán que atarte a una funcionalidad del proveedor va contra lo que defendimos en la sección 3.1, cuando elegimos Spring AI precisamente para no depender de nadie. Es una objeción razonable, pero aquí el coste de salida es bajo: es un flag. Si mañana cambias a un modelo que no lo soporta, el código compila igual y Spring AI vuelve al modo prompt. Lo que pierdes es la garantía, no la portabilidad.
+
+<Decision
+  elige="Salida nativa del proveedor en los clientes que extraen datos para procesos automáticos."
+  frente="Esquema como texto en el prompt, que funciona con cualquier modelo pero sin garantía de forma."
+  cambiaria="Si el modelo que necesitas no la soporta, o es un modelo con razonamiento que mezcla texto y JSON (pasa con algunos de Ollama)."
+/>
+
+## Segunda defensa: validar y pedir que corrija
+
+La salida nativa garantiza la **forma**. Lo que no garantiza es que el modelo no se equivoque al rellenarla, y tampoco está siempre disponible. Para eso está `validateSchema()`:
+
+```java
+Factura f = chatClient.prompt()
+        .user(u -> u.text("Extrae los datos de esta factura: {texto}").param("texto", texto))
+        .call()
+        .entity(Factura.class, spec -> spec
+                .useProviderStructuredOutput()
+                .validateSchema());
+```
+
+Con esto, Spring AI registra un `StructuredOutputValidationAdvisor` que valida la respuesta contra el JSON Schema. Si no cumple, **añade el error concreto al prompt y repite la llamada**, hasta tres intentos por defecto. Es un reintento con feedback: el modelo recibe "el campo total debe ser un number" y lo corrige.
+
+Si quieres cambiar el número de intentos, construyes tú el advisor y lo registras en el cliente, que sustituye al que se añade automáticamente:
+
+```java
+var validacion = StructuredOutputValidationAdvisor.builder()
+        .outputType(Factura.class)
+        .maxRepeatAttempts(2)
+        .build();
+
+ChatClient extractor = builder.defaultAdvisors(validacion).build();
+```
+
+Cada reintento es **una llamada completa al modelo**: pagas otra vez la factura entera como entrada, más el error. El advisor acumula el consumo de todos los intentos en la respuesta, así que si usas `responseEntity()` verás el coste real, no el del último intento. Y no reintenta cuando el modelo se niega a responder o lo corta un filtro de seguridad: insistir ahí no cambia nada.
+
+Te dirán que reintentar es tapar el problema y que mejor falle rápido. En un endpoint interactivo, con alguien esperando, tiene sentido: dos intentos como mucho y un error claro. En un proceso por lotes que extrae datos de 5.000 facturas por la noche, un reintento que corrige un formato es mucho más barato que una persona revisando el registro a mano por la mañana.
+
+<Decision
+  elige="validateSchema() con 2 o 3 intentos en procesos por lotes; 1 o 2 en endpoints con un usuario esperando."
+  frente="Fallar a la primera y mandar el registro a revisión manual."
+  cambiaria="Si las métricas muestran que casi nunca se recupera en el segundo intento: entonces reintentar solo suma coste y latencia."
+/>
+
+<Callout type="warning">
+  Ni `validateSchema()` ni `entity()` funcionan con `.stream()`. Las dos necesitan la respuesta completa. Lo adelantamos en la sección 3.3: si necesitas un objeto Java, usa `.call()`.
+</Callout>
+
+## Lo que el esquema no ve
+
+Un JSON Schema comprueba forma y tipos: que `total` es un número, que `proveedor` es un texto. No sabe que la base más el IVA tiene que dar el total, ni que la fecha de una factura no puede ser del año que viene. Eso son **reglas de negocio**, y en Spring ya sabes dónde viven: en Bean Validation y en tu código.
+
+```java
+record Factura(
+        @NotBlank String proveedor,
+        String nif,
+        String fechaEmision,
+        @NotNull @PositiveOrZero BigDecimal baseImponible,
+        @NotNull @PositiveOrZero BigDecimal iva,
+        @NotNull @Positive BigDecimal total,
+        List<String> camposNoEncontrados) {
+
+    @JsonIgnore
+    @AssertTrue(message = "base imponible + IVA no coincide con el total")
+    boolean isTotalCuadra() {
+        return baseImponible == null || iva == null || total == null
+                || baseImponible.add(iva).compareTo(total) == 0;
+    }
+}
+```
+
+```java
+Factura f = extractor.prompt()/* ... */.call().entity(Factura.class);
+Set<ConstraintViolation<Factura>> errores = validator.validate(f);
+if (!errores.isEmpty()) {
+    revisionManual.enviar(texto, f, errores);
+}
+```
+
+Es el mismo patrón que con un `@RequestBody`: lo que entra de fuera se valida antes de tocar tu dominio. La diferencia es que aquí el "cliente" que te manda datos mal formados es un modelo.
+
+Y queda una tercera capa que ninguna validación automática cubre: **el dato con formato perfecto que es falso**. Un NIF con la forma correcta que no aparece en el documento pasa el esquema y pasa Bean Validation. Juega con los casos:
+
+<CapasValidacionViz />
+
+Por eso el record tiene el campo `camposNoEncontrados`. Si tu esquema exige un NIF y el documento no lo tiene, le estás pidiendo al modelo que se lo invente. Darle una salida explícita — "esto no lo encuentro" — reduce ese incentivo, y te da una señal que puedes usar: cualquier factura con campos no encontrados va a revisión. Para los datos críticos, como el NIF o el IBAN, el último control es cruzarlos con tu maestro de proveedores, no con el modelo.
+
+<Decision
+  elige="Un campo explícito en el record para lo que el modelo no encuentra, y contraste de los datos críticos con tus maestros."
+  frente="Un record donde todo es obligatorio, que obliga al modelo a rellenar algo aunque no esté en el documento."
+  cambiaria="Si los documentos de entrada son siempre de la misma plantilla y están completos: ahí el campo extra solo añade ruido."
+/>
+
+## Cuándo no usar entity()
+
+No todo lo que sale de un LLM necesita ser un objeto. Si la respuesta va directa a una persona — un chat, un resumen, un borrador de correo —, el texto libre es lo correcto y forzar JSON solo empeora la redacción. `entity()` es para cuando **el siguiente que lee la respuesta es tu código**.
+
+<Callout type="info">
+  En el capítulo 4 volvemos a la salida estructurada desde el lado del prompt: cómo describir bien cada campo para que el modelo lo rellene como esperas. Aquí nos quedamos con la parte de Spring AI.
+</Callout>
+
+## El mental model
+
+- `entity()` convierte la respuesta en tu record; por defecto, el esquema va como texto en el prompt.
+- `useProviderStructuredOutput()` hace que lo garantice el proveedor. Si el modelo no lo soporta, se ignora en silencio.
+- `validateSchema()` valida y reintenta con el error. Cada intento cuesta una llamada.
+- El esquema valida forma; tus reglas de negocio, Bean Validation; los datos críticos, tus maestros.
+
+<Callout>
+  Trata la salida de un LLM como el body de una petición que no controlas: tiene contrato, se valida, y lo que no cuadra no entra en tu dominio.
+</Callout>
