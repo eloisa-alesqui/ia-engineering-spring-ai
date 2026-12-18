@@ -1,0 +1,167 @@
+---
+title: "3.5 Memoria conversacional: sesiones, ventanas y persistencia"
+---
+
+import { Callout } from 'nextra/components'
+import Decision from '../../../components/Decision'
+import MemoriaSesionViz from '../../../components/MemoriaSesionViz'
+
+# 3.5 Memoria conversacional: sesiones, ventanas y persistencia
+
+La API de un LLM es stateless. Cada llamada empieza de cero: si en el turno anterior el usuario te dijo su número de póliza, el modelo no lo sabe a menos que se lo vuelvas a mandar. Lo que en un chat parece memoria es, en realidad, tu aplicación **reenviando la conversación en cada llamada**.
+
+Eso tiene dos consecuencias que conviene tener claras desde el principio. La memoria es **estado de tu aplicación**, con todo lo que implica: dónde se guarda, cuánto dura, quién puede leerla. Y cada mensaje que reenvías **son tokens que pagas** otra vez.
+
+## Session Memory: un log, no una lista
+
+Spring AI 2.1 resuelve la memoria con **Session Memory**. La idea central te sonará si has trabajado con event sourcing: una sesión es un **log de eventos que solo crece**. Cada mensaje del usuario, cada respuesta del modelo y cada llamada a una herramienta se añade al final, y nunca se modifica.
+
+Lo que recibe el modelo no es el log entero, sino una **vista** del log. Cuando limitas la memoria a los últimos mensajes o resumes lo antiguo, cambias la vista; el log sigue intacto. Es como la diferencia entre una tabla de auditoría y la consulta que lanzas sobre ella.
+
+<Callout type="info">
+  Si vienes de versiones anteriores, conocerás `ChatMemory`, `MessageWindowChatMemory` y `MessageChatMemoryAdvisor`. En 2.1 están deprecados y desaparecen en 3.0. En este libro usamos Session Memory directamente.
+</Callout>
+
+## Dependencias y configuración
+
+Para guardar las sesiones en base de datos, añades el starter JDBC:
+
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-starter-model-session-jdbc</artifactId>
+</dependency>
+```
+
+Con un `DataSource` en el contexto, Spring Boot crea un `SessionService` sobre tu base de datos. Funciona con PostgreSQL, MySQL, MariaDB, SQL Server, H2 y HSQLDB. El esquema son tres tablas: `AI_SESSION`, `AI_SESSION_INDEX` y `AI_SESSION_EVENT`. En una base de datos embebida se crean solas; en el resto, en desarrollo puedes dejar que Spring AI las cree, y en producción las aplicas con tu herramienta de migraciones, como cualquier otra tabla.
+
+```yaml
+spring:
+  ai:
+    session:
+      time-to-live: 30d
+      repository:
+        jdbc:
+          initialize-schema: always   # solo en desarrollo
+```
+
+Después registras los advisors de sesión en tu `ChatClient`:
+
+```java
+@Bean
+ChatClient asistente(ChatClient.Builder builder, SessionService sessionService) {
+    return builder
+            .defaultSystem("Eres el asistente de atención al cliente de una aseguradora.")
+            .defaultAdvisors(SessionAdvisors.builder(sessionService).build())
+            .build();
+}
+```
+
+Y en cada llamada indicas a qué sesión pertenece:
+
+```java
+String respuesta = asistente.prompt()
+        .user(pregunta)
+        .advisors(SessionAdvisors.session(sesionId))
+        .call()
+        .content();
+```
+
+La primera vez que llega un identificador nuevo, la sesión se crea sola. Si te olvidas de pasarlo, la llamada falla con un `IllegalStateException`: no hay una sesión compartida por defecto, y es mejor así. Una sesión por defecto es la forma más rápida de que dos usuarios acaben leyendo la conversación del otro.
+
+## ¿De quién es la sesión?
+
+Esa última frase merece una decisión propia. El identificador de sesión viaja en cada petición, y lo más cómodo es que lo mande el frontend. El problema es el mismo que con cualquier identificador en una URL: si tu backend acepta el que le llega sin comprobar nada, cualquiera que adivine o intercepte un identificador puede **seguir la conversación de otro usuario**, con todo lo que este le haya contado al asistente.
+
+La forma de evitarlo es la que ya aplicas con un pedido o una factura: el backend genera el identificador (un UUID, no un número secuencial), lo asocia al usuario autenticado y, en cada petición, comprueba que la sesión pertenece a quien la pide antes de pasarla al advisor. Te dirán que es una tabla más que mantener. Lo es, pero es la misma comprobación de propiedad que haces en cualquier recurso de tu API, y aquí el recurso contiene lo que tus clientes le cuentan a un asistente.
+
+<Decision
+  elige="Identificador de sesión generado por el backend, asociado al usuario autenticado y comprobado en cada petición."
+  frente="Aceptar el identificador que manda el cliente tal cual llega."
+  cambiaria="Si el asistente es anónimo y no guarda nada sensible, como un buscador de preguntas frecuentes: ahí basta con un UUID aleatorio."
+/>
+
+## Cuánta conversación reenviar
+
+Sin límites, cada turno reenvía todos los anteriores. Una conversación de 40 turnos manda en la última llamada los 39 anteriores. El coste por llamada crece sin parar y, tarde o temprano, chocas con la ventana de contexto del modelo.
+
+Session Memory te da dos herramientas. La primera es una **ventana**: el modelo solo ve los últimos N eventos.
+
+```java
+SessionAdvisors.builder(sessionService)
+        .memory(memory -> memory.eventFilter(EventFilter.lastN(20)))
+        .build();
+```
+
+La segunda es la **compactación**: cuando la conversación llega a cierto tamaño, se conservan los últimos turnos y, si quieres, lo anterior se resume con el propio modelo.
+
+```java
+SessionAdvisors.builder(sessionService)
+        .compaction(new TurnCountTrigger(20),
+                WindowCompactionStrategy.builder()
+                        .lastTurns(10)
+                        .summarizer(ChatModelSummarizer.builder(chatModel).build())
+                        .build())
+        .build();
+```
+
+Mueve el turno y compara las tres estrategias:
+
+<MemoriaSesionViz />
+
+La compactación siempre corta en el límite de un turno, así que nunca deja el resultado de una herramienta sin la llamada que lo produjo. Se ejecuta después de responder y, si falla, la respuesta llega igual. Con `asyncCompaction(true)` ni siquiera retrasa la respuesta al usuario.
+
+El resumen parece la opción obvia: no pierdes el contexto antiguo y el coste se mantiene acotado. Pero tiene dos costes que no se ven en el código. Cada compactación es **una llamada más al modelo**. Y un resumen **pierde información**: si el usuario dio un dato concreto en el turno 3 — un número de siniestro, una fecha —, puede que el resumen lo conserve o puede que no. Recuerda que el log sigue completo, así que el dato no se pierde para ti; se pierde para el modelo.
+
+En la mayoría de asistentes de atención al cliente, las conversaciones son cortas y lo que importa es lo reciente. Una ventana sin resumen es más barata, más predecible y más fácil de explicar cuando algo sale raro.
+
+<Decision
+  elige="Ventana de los últimos mensajes, sin resumen, para empezar."
+  frente="Compactación con resumen hecho por el modelo desde el primer día."
+  cambiaria="Si tus métricas muestran conversaciones largas en las que el contexto del principio importa, como la tramitación de un siniestro a lo largo de varios días."
+/>
+
+## El system prompt no se guarda
+
+Un detalle que sorprende: Session Memory **no guarda los mensajes de sistema**. Las instrucciones se envían en cada petición con `defaultSystem(...)` o `.system(...)`.
+
+Es lo correcto. El system prompt es configuración, no conversación. Si mañana corriges una instrucción, quieres que se aplique también a las conversaciones que ya estaban abiertas, no solo a las nuevas. Si de verdad necesitas guardarlo, existe la propiedad `spring.ai.session.allow-system-messages`, pero piénsatelo dos veces.
+
+## Dónde guardar las sesiones
+
+Hay un `InMemorySessionRepository`, pensado para tests y demos: las sesiones se pierden al reiniciar y no se comparten entre instancias. En cuanto tienes dos réplicas detrás de un balanceador, el segundo mensaje del usuario puede caer en la instancia que no conoce la conversación.
+
+Con JDBC ese problema desaparece. Los advisors de sesión no guardan estado propio, así que cualquier instancia puede atender cualquier turno. Y si tu aplicación ya usa PostgreSQL — lo más probable —, no añades ninguna pieza nueva a tu infraestructura. Te dirán que una base de datos relacional no es el sitio para algo con tanta escritura y que Redis sería más rápido. Ahora mismo, en Spring AI 2.1, el repositorio que existe es el JDBC; los de Redis, MongoDB y otros están anunciados, pero aún no disponibles. Y en la mayoría de aplicaciones, un `INSERT` por mensaje no es lo que va a tumbar tu base de datos: lo va a ser el modelo, que tarda segundos en responder.
+
+<Decision
+  elige="Repositorio JDBC sobre el PostgreSQL que ya tienes."
+  frente="Memoria en el proceso, o esperar a un repositorio sobre Redis."
+  cambiaria="Si el volumen de conversaciones simultáneas hace que las escrituras de sesión compitan con las transacciones de negocio: entonces, una base de datos separada para sesiones."
+/>
+
+Dos cosas más que vas a necesitar en producción. Spring AI **no serializa las llamadas sobre una misma sesión**: si el usuario hace doble clic y envía dos mensajes a la vez, eso lo controlas tú, por ejemplo deshabilitando el envío en el frontend mientras llega la respuesta, o con un bloqueo por sesión en el backend. Y las sesiones caducadas **no se borran solas**. El `time-to-live` marca la caducidad, pero el borrado lo lanzas tú:
+
+```java
+@Scheduled(cron = "0 0 3 * * *")
+void limpiarSesiones() {
+    sessionService.deleteExpiredSessions(Instant.now());
+}
+```
+
+Esa tarea no es opcional. Las conversaciones con un asistente están llenas de datos personales, y el RGPD te obliga a no guardarlos más tiempo del necesario. El `time-to-live` es tu política de retención; el `@Scheduled`, lo que la cumple.
+
+<Callout type="warning">
+  El log de la sesión guarda también las llamadas a herramientas y sus resultados. Si una herramienta devuelve datos de un cliente, esos datos quedan en `AI_SESSION_EVENT` hasta que borres la sesión. Tenlo en cuenta en tu registro de actividades de tratamiento.
+</Callout>
+
+## El mental model
+
+- El modelo no recuerda nada: la memoria es tu aplicación reenviando la conversación.
+- Session Memory es un log que solo crece; el modelo ve una vista filtrada o compactada de ese log.
+- El identificador de sesión lo genera y lo comprueba el backend, como cualquier recurso de tu API.
+- Ventana para empezar, resumen cuando las métricas lo pidan.
+- JDBC en producción, borrado programado de las sesiones caducadas y llamadas serializadas por sesión.
+
+<Callout>
+  La memoria de un asistente no está en el modelo, está en tu base de datos. Trátala como cualquier otro dato personal: con dueño, con límite y con fecha de borrado.
+</Callout>
